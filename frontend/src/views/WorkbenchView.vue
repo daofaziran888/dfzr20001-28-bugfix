@@ -50,7 +50,11 @@
             <strong>{{ getProcessName(node.module) }}</strong>
             <span>ID:{{ node.entry_id }}</span>
             <span class="node-status-tag" :class="node.status">{{ node.status }}</span>
+            <span v-if="node.frozen" class="node-freeze-tag" :title="node.freeze_reason || ''">
+              已冻结
+            </span>
           </div>
+          <div v-if="node.freeze_reason" class="node-freeze-reason">{{ node.freeze_reason }}</div>
           <div v-if="node.data" class="node-meta">
             <span v-if="node.data['鲜叶重量'] || node.data['投入重量']">
               重量: {{ node.data['鲜叶重量'] || node.data['投入重量'] }}kg
@@ -62,6 +66,39 @@
       </div>
     </div>
 
+    <!-- 不合格处置回执面板 -->
+    <div v-if="receipt" class="receipt-panel" data-testid="defect-receipt">
+      <div class="receipt-head">
+        <h4>处置 #{{ receipt.defect_id }} 冻结回执</h4>
+        <button class="link" type="button" @click="receipt = null">关闭</button>
+      </div>
+      <p class="receipt-line">
+        冻结原因：<strong>{{ receipt.冻结原因 || '—' }}</strong>
+        ｜共冻结 {{ receipt.冻结记录数 }} 条
+      </p>
+      <ul class="receipt-list">
+        <li v-for="key in receipt.冻结记录清单" :key="key" class="receipt-key">{{ key }}</li>
+      </ul>
+      <table v-if="receipt.冻结范围明细.length" class="data-table receipt-table">
+        <thead>
+          <tr><th>工序</th><th>记录ID</th><th>登记编号</th><th>状态</th><th>冻结</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="item in receipt.冻结范围明细" :key="`${item.module}/${item.entry_id}`">
+            <td>{{ item.module_name }}</td>
+            <td>{{ item.entry_id }}</td>
+            <td>{{ item.登记编号 || '—' }}</td>
+            <td>{{ item.status }}</td>
+            <td>
+              <span :class="item.frozen ? 'freeze-badge on' : 'freeze-badge'">
+                {{ item.frozen ? '已冻结' : '未冻结' }}
+              </span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <table class="data-table">
       <thead>
         <tr>
@@ -71,9 +108,16 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`"
+          :data-status="String(row.status)" :class="{ 'row-frozen': row.frozen }">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
+          <td>
+            {{ row.status }}
+            <span v-if="Boolean(row.frozen)" class="freeze-badge on"
+              :title="String(row.freeze_reason || '')">
+              已冻结
+            </span>
+          </td>
           <td class="row-actions">
             <button
               v-for="action in meta.actions"
@@ -81,9 +125,21 @@
               class="link"
               type="button"
               :data-testid="`action-${row.id}-${action}`"
+              :disabled="Boolean(row.frozen)"
+              :title="Boolean(row.frozen) ? String(row.freeze_reason || '记录已冻结，不可操作') : ''"
               @click="runAction(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="meta.key === 'defect'"
+              class="link receipt-link"
+              type="button"
+              data-testid="view-receipt"
+              @click="viewReceipt(Number(row.id))"
+              title="查看本处置的冻结原因与关联清单"
+            >
+              冻结回执
             </button>
             <button
               v-if="row['批次号']"
@@ -144,7 +200,8 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
-import { fetchTraceChain } from '@/api/pipeline-client'
+import { fetchDefectReceipt, fetchTraceChain } from '@/api/pipeline-client'
+import type { DefectReceipt } from '@/api/pipeline-client'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -175,6 +232,8 @@ const traceBatchNo = ref('')
 const traceChain = ref<any[]>([])
 const traceLoading = ref(false)
 const traceError = ref('')
+// 不合格处置冻结回执
+const receipt = ref<DefectReceipt | null>(null)
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -232,6 +291,10 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  if (row.frozen) {
+    errorMessage.value = `记录已冻结（${row.freeze_reason || '不合格处置'}），不允许${action}`
+    return
+  }
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
@@ -261,7 +324,8 @@ async function viewBatchTrace(batchNo: string) {
     const result = await fetchTraceChain(batchNo)
     traceChain.value = (result.chain || []).map((node: any) => ({
       ...node,
-      frozen: false,
+      frozen: Boolean(node.frozen),
+      freeze_reason: node.freeze_reason || null,
       status: node.data?.status || '',
     }))
   } catch (err: any) {
@@ -269,6 +333,16 @@ async function viewBatchTrace(batchNo: string) {
     traceChain.value = []
   } finally {
     traceLoading.value = false
+  }
+}
+
+async function viewReceipt(defectId: number) {
+  errorMessage.value = ''
+  try {
+    const result = await fetchDefectReceipt(defectId)
+    receipt.value = result.receipt
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '冻结回执查询失败'
   }
 }
 
@@ -371,5 +445,90 @@ onMounted(reload)
 .trace-link:hover, .upstream-link:hover {
   background: #27ae60;
   color: white !important;
+}
+.receipt-link {
+  color: #c0392b !important;
+  margin-left: 6px;
+  padding: 2px 6px;
+  font-size: 11px;
+  border: 1px solid #c0392b;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.receipt-link:hover {
+  background: #c0392b;
+  color: white !important;
+}
+.row-frozen {
+  background: #fdf0f2;
+}
+.row-frozen td {
+  color: #922b21;
+}
+.freeze-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  border: 1px solid #bdc3c7;
+  color: #7f8c8d;
+}
+.freeze-badge.on {
+  background: #fdecea;
+  border-color: #e74c3c;
+  color: #c0392b;
+}
+button.link:disabled {
+  color: #b3b3b3 !important;
+  border-color: #ddd;
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+.node-freeze-tag {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 0 4px;
+  background: #e74c3c;
+  color: #fff;
+  border-radius: 2px;
+  font-size: 9px;
+}
+.node-freeze-reason {
+  margin-top: 2px;
+  font-size: 9px;
+  color: #c0392b;
+  word-break: break-all;
+}
+.receipt-panel {
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  background: #fff8f7;
+  border-radius: 6px;
+  border-left: 3px solid #e74c3c;
+}
+.receipt-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.receipt-head h4 {
+  margin: 0;
+  font-size: 14px;
+  color: #7b241c;
+}
+.receipt-line {
+  margin: 8px 0;
+  font-size: 12px;
+  color: #555;
+}
+.receipt-list {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  font-size: 12px;
+  color: #922b21;
+}
+.receipt-table {
+  font-size: 12px;
 }
 </style>

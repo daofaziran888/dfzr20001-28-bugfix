@@ -7,6 +7,45 @@ export interface TraceNode {
   module: string
   entry_id: number
   data: Record<string, string | number>
+  frozen?: boolean
+  freeze_reason?: string | null
+}
+
+export interface FreezeScopeItem {
+  module: string
+  module_name: string
+  entry_id: number
+  登记编号: string
+  status: string
+  frozen: boolean
+  freeze_reason: string | null
+}
+
+export interface DefectReceipt {
+  defect_id: number
+  批次号: string
+  缺陷类型: string
+  发现节点: string
+  处置方式: string
+  status: string
+  冻结原因: string | null
+  冻结记录数: number
+  冻结记录清单: string[]
+  冻结范围明细: FreezeScopeItem[]
+}
+
+export interface NodeCapabilities {
+  exists: boolean
+  module: string
+  entry_id: number
+  登记编号: string
+  status: string
+  is_draft: boolean
+  frozen: boolean
+  freeze_reason: string | null
+  source_defect_id: number | null
+  capabilities: string[]
+  说明: string
 }
 
 export interface TraceChain {
@@ -79,6 +118,36 @@ export async function freezeDownstream(
     reason,
   })
   return fetchJson(`${API}/${batchNo}/freeze-downstream?${params.toString()}`)
+}
+
+export async function fetchDefectReceipt(
+  defectEntryId: number
+): Promise<{ ok: boolean; receipt: DefectReceipt }> {
+  return fetchJson(`${API}/defect/${defectEntryId}/receipt`)
+}
+
+export async function fetchNodeCapabilities(
+  processModule: string,
+  entryId: number
+): Promise<{ ok: boolean; detail: NodeCapabilities }> {
+  return fetchJson(`${API}/node/${processModule}/${entryId}/capabilities`)
+}
+
+export async function fetchBranchDownstream(
+  processModule: string,
+  entryId: number,
+  batchNo = ''
+): Promise<{ ok: boolean; root: string; items: Array<{
+  module: string
+  module_name: string
+  entry_id: number
+  status: string
+  frozen: boolean
+}> }> {
+  const params = new URLSearchParams()
+  if (batchNo) params.set('batch_no', batchNo)
+  const query = params.toString()
+  return fetchJson(`${API}/node/${processModule}/${entryId}/downstream${query ? `?${query}` : ''}`)
 }
 
 export async function linkSample(

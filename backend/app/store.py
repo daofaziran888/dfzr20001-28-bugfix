@@ -22,8 +22,10 @@ class Store:
         self._events: list[dict[str, Any]] = []
         # 幂等请求缓存：request_id -> 上次执行结果
         self._idempotency: dict[str, dict[str, Any]] = {}
-        # 冻结标记：被不合格处置关联的记录 id -> True
+        # 冻结标记：被不合格处置关联的记录 (module, entry_id) -> 冻结原因
         self._frozen: dict[tuple[str, int], str] = {}
+        # 冻结来源：(module, entry_id) -> 触发冻结的缺陷单 id
+        self._freeze_sources: dict[tuple[str, int], int] = {}
         # 初始化建种子血缘索引
         self._build_lineage_from_seed()
 
@@ -119,13 +121,16 @@ class Store:
 
     # ── 冻结 ──
 
-    def freeze_entry(self, module: str, entry_id: int, reason: str) -> bool:
+    def freeze_entry(self, module: str, entry_id: int, reason: str,
+                     source_defect_id: int | None = None) -> bool:
         row = self.find(module, entry_id)
         if row is None:
             return False
         row["frozen"] = True
         row["freeze_reason"] = reason
         self._frozen[(module, entry_id)] = reason
+        if source_defect_id is not None:
+            self._freeze_sources[(module, entry_id)] = source_defect_id
         return True
 
     def is_frozen(self, module: str, entry_id: int) -> bool:
@@ -133,6 +138,24 @@ class Store:
 
     def get_frozen_reason(self, module: str, entry_id: int) -> str | None:
         return self._frozen.get((module, entry_id))
+
+    def get_freeze_source(self, module: str, entry_id: int) -> int | None:
+        """返回触发该记录冻结的缺陷单 id。"""
+        return self._freeze_sources.get((module, entry_id))
+
+    def get_frozen_keys(self) -> list[tuple[str, int]]:
+        """返回当前全部冻结记录的键。"""
+        return list(self._frozen.keys())
+
+    def clear_all_freezes(self) -> None:
+        """清空全部冻结标记（测试/重置用）。"""
+        self._frozen.clear()
+        self._freeze_sources.clear()
+        for module in self._tables:
+            for row in self._tables[module]:
+                if row.get("frozen"):
+                    row["frozen"] = False
+                row.pop("freeze_reason", None)
 
     # ── 重量/损耗计算辅助 ──
 

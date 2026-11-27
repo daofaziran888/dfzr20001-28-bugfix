@@ -54,19 +54,21 @@ class ShipmentService(BaseModuleService):
                 if not trace_codes:
                     return False, "缺少已激活的溯源码段，不允许确认发运"
 
-                # 包装已确认
-                lineage = store.get_batch_lineage_nodes(batch_no)
-                for n in lineage:
+                # 包装已确认（只检查本发运单所在支路的包装，不受同批其他支路影响）
+                from app.services.pipeline import pipeline as pl
+                ancestry = pl.get_branch_ancestry("shipment", int(entry["id"]), batch_no)
+                for n in ancestry:
                     if n["module"] == "packing":
                         pack_entry = store.find("packing", n["entry_id"])
                         if pack_entry and pack_entry.get("status") != "已确认":
-                            return False, "该批次的包装规格尚未确认，请先确认包装后再发运"
+                            return False, "该支路的包装规格尚未确认，请先确认包装后再发运"
 
-                # 冻结检查
-                for n in lineage:
+                # 冻结检查：仅当前支路祖先链触及冻结才拦截；
+                # 同批其他支路（如并行的不合格支路）被冻结不影响本支路发运。
+                for n in ancestry:
                     if store.is_frozen(n["module"], n["entry_id"]):
                         reason = store.get_frozen_reason(n["module"], n["entry_id"])
-                        return False, f"批次中存在冻结记录（{reason}），不允许发运"
+                        return False, f"本支路存在冻结记录（{reason}），不允许发运"
         return True, None
 
     def get_shipped_batches(self) -> list[dict[str, Any]]:

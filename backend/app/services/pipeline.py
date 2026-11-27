@@ -302,10 +302,12 @@ class Pipeline:
                 w["产出重量"] = data.get("产出重量", "")
             weight_chain.append(w)
 
-        # 冻结检查
+        # 冻结检查（逐节点标注，看板可直接区分支路冻结范围）
         frozen_count = 0
         for node in ordered:
-            if store.is_frozen(node["module"], node["entry_id"]):
+            node["frozen"] = store.is_frozen(node["module"], node["entry_id"])
+            node["freeze_reason"] = store.get_frozen_reason(node["module"], node["entry_id"])
+            if node["frozen"]:
                 frozen_count += 1
 
         return {
@@ -356,37 +358,218 @@ class Pipeline:
 
     # ── 不合格处置联动 ──
 
+    def resolve_defect_node(self, defect_entry: dict[str, Any]) -> tuple[str | None, int | None]:
+        """解析缺陷单的发现节点，返回 (工序模块, 记录ID)。
+
+        优先使用结构化字段 process_module/process_entry_id，
+        其次从「发现节点」文本中解析，如「萎凋记录#7」「杀青#3」。
+        """
+        process_module = defect_entry.get("process_module")
+        process_entry_id = defect_entry.get("process_entry_id")
+        if process_module and process_entry_id is not None:
+            return str(process_module), int(process_entry_id)
+
+        node_desc = str(defect_entry.get("发现节点", "") or "")
+        target_id = None
+        for part in node_desc.replace("＃", "#").split("#"):
+            part = part.strip()
+            if part.isdigit():
+                target_id = int(part)
+                break
+        if target_id is None:
+            return None, None
+
+        resolved = self._resolve_module_from_node(node_desc)
+        if resolved:
+            return resolved, target_id
+
+        # 文本里没匹配到工序名时，按工序顺序在批次血缘中定位该 id
+        batch_no = defect_entry.get("批次号", "")
+        for node in store.get_batch_lineage_nodes(batch_no):
+            if node["entry_id"] == target_id:
+                return node["module"], target_id
+        return None, target_id
+
+    def get_branch_ancestry(self, module: str, entry_id: int,
+                            batch_no: str = "") -> list[dict[str, Any]]:
+        """沿「上游记录ID」返回节点自身及其全部上游祖先（同批次）。
+
+        用于发运等门禁：只判断当前支路是否触及冻结，不受同批其他支路影响。
+        老数据缺少上游字段时，回退到批次血缘。
+        """
+        row = store.find(module, entry_id)
+        if row is None:
+            return []
+
+        result: list[dict[str, Any]] = [{"module": module, "entry_id": entry_id}]
+        seen = {(module, entry_id)}
+        current_module, current_id = module, entry_id
+        used_links = False
+
+        while True:
+            current = store.find(current_module, current_id)
+            if current is None:
+                break
+            up_module = current.get("上游工序")
+            try:
+                up_id = int(current.get("上游记录ID")) if current.get("上游记录ID") is not None else None
+            except (TypeError, ValueError):
+                up_id = None
+            if not up_module or up_id is None:
+                break
+            used_links = True
+            key = (str(up_module), up_id)
+            if key in seen:
+                break
+            seen.add(key)
+            result.append({"module": key[0], "entry_id": key[1]})
+            current_module, current_id = key
+
+        if used_links:
+            return result
+
+        # 回退：无上游字段的老数据，使用批次血缘
+        if batch_no:
+            return store.get_batch_lineage_nodes(batch_no)
+        return result
+
+    def get_branch_downstream(self, root_module: str, root_id: int,
+                              batch_no: str = "") -> list[dict[str, Any]]:
+        """按「上游记录ID」真实血缘，返回发现节点自身及其全部下游支路记录。
+
+        只跟随同批次、且上游直接指向当前节点的记录；同工序的其他支路不会被纳入。
+        老数据缺少上游字段时，回退到「批次血缘中工序顺序严格靠后且同批次无分叉」
+        的节点，避免把同工序兄弟支路误判为下游。
+        """
+        root = store.find(root_module, root_id)
+        if root is None:
+            return []
+
+        result: list[dict[str, Any]] = [{"module": root_module, "entry_id": root_id}]
+        seen = {(root_module, root_id)}
+        frontier = [(root_module, root_id)]
+        used_parent_links = False
+
+        while frontier:
+            current_module, current_id = frontier.pop(0)
+            children = self._find_direct_children(current_module, current_id, batch_no)
+            if children:
+                used_parent_links = True
+            for child in children:
+                key = (child["module"], child["entry_id"])
+                if key not in seen:
+                    seen.add(key)
+                    result.append(child)
+                    frontier.append(key)
+
+        if used_parent_links:
+            return result
+
+        # 回退路径：老数据无上游字段，且该工序在批次内只有一条记录（无分叉）
+        return self._fallback_downstream_by_order(root_module, root_id, batch_no, seen)
+
+    def _find_direct_children(self, parent_module: str, parent_id: int,
+                              batch_no: str) -> list[dict[str, Any]]:
+        """找出上游直接指向 (parent_module, parent_id) 的同批次工序记录。"""
+        children: list[dict[str, Any]] = []
+        for module in self._process_order:
+            if module == parent_module:
+                continue
+            for row in store.rows(module):
+                if batch_no and row.get("批次号") and row.get("批次号") != batch_no:
+                    continue
+                if str(row.get("上游工序", "")) != parent_module:
+                    continue
+                try:
+                    upstream_id = int(row.get("上游记录ID"))
+                except (TypeError, ValueError):
+                    continue
+                if upstream_id == parent_id:
+                    children.append({"module": module, "entry_id": int(row["id"])})
+        return children
+
+    def _fallback_downstream_by_order(self, root_module: str, root_id: int,
+                                      batch_no: str,
+                                      seen: set[tuple[str, int]]) -> list[dict[str, Any]]:
+        """无上游字段老数据的保守回退：仅在同批次该工序无分叉时按工序顺序取下游。"""
+        if not batch_no:
+            return [{"module": root_module, "entry_id": root_id}]
+        lineage = store.get_batch_lineage_nodes(batch_no)
+        root_idx = self._order_index.get(root_module, -1)
+
+        # 同工序存在多条记录（分叉支路）时无法区分归属，不再按顺序猜下游
+        same_stage = [n for n in lineage if n["module"] == root_module]
+        if len(same_stage) > 1:
+            return [{"module": root_module, "entry_id": root_id}]
+
+        result = [{"module": root_module, "entry_id": root_id}]
+        for node in lineage:
+            node_idx = self._order_index.get(node["module"], -1)
+            key = (node["module"], node["entry_id"])
+            if node_idx > root_idx and key not in seen:
+                seen.add(key)
+                result.append({"module": node["module"], "entry_id": node["entry_id"]})
+        return result
+
     def freeze_batch_downstream(self, batch_no: str, defect_entry_id: int,
                                  reason: str) -> tuple[int, list[str]]:
-        """冻结批次中指定缺陷发现节点之后的所有下游记录。"""
+        """冻结缺陷发现节点自身及其真实下游支路记录。
+
+        冻结范围严格限定为：
+        - 发现节点对应的工序记录本身；
+        - 经「上游记录ID」血缘可达的同批次下游记录（含已生成的下游草稿）。
+        不冻结上游记录（如采摘）、同工序的其他支路、缺陷单自身。
+        重复执行时保持同一原因与同一份关联清单（幂等）。
+        """
         defect_entry = store.find("defect", defect_entry_id)
         if defect_entry is None:
             return 0, [f"缺陷记录 {defect_entry_id} 不存在"]
 
-        # 找到缺陷发现节点对应的工序模块
-        discovered_at = defect_entry.get("发现节点", "")
-        defect_module = self._resolve_module_from_node(discovered_at)
+        root_module, root_id = self.resolve_defect_node(defect_entry)
+        if root_module is None or root_id is None:
+            return 0, []
 
-        lineage_nodes = store.get_batch_lineage_nodes(batch_no)
+        target_nodes = self.get_branch_downstream(root_module, root_id, batch_no)
+        full_reason = f"不合格处置#{defect_entry_id}: {reason}"
+
         frozen_count = 0
-        frozen_keys = []
-        should_freeze = False
-
-        if defect_module:
-            should_freeze = True
-
-        for node in lineage_nodes:
-            if node["module"] == defect_module:
-                # 冻结当前节点及后续节点
-                pass
-            if should_freeze:
-                success = store.freeze_entry(node["module"], node["entry_id"],
-                                              f"不合格处置#{defect_entry_id}: {reason}")
-                if success:
-                    frozen_count += 1
-                    frozen_keys.append(f"{node['module']}/{node['entry_id']}")
+        frozen_keys: list[str] = []
+        for node in target_nodes:
+            module, entry_id = node["module"], node["entry_id"]
+            # 缺陷单自身与非工序模块永不纳入
+            if module == "defect":
+                continue
+            success = store.freeze_entry(module, entry_id, full_reason,
+                                         source_defect_id=defect_entry_id)
+            if success:
+                frozen_count += 1
+                frozen_keys.append(f"{module}/{entry_id}")
 
         return frozen_count, frozen_keys
+
+    def get_freeze_scope(self, batch_no: str, defect_entry_id: int) -> list[dict[str, Any]]:
+        """返回某缺陷处置按规则应冻结的记录清单（不执行冻结）。"""
+        defect_entry = store.find("defect", defect_entry_id)
+        if defect_entry is None:
+            return []
+        root_module, root_id = self.resolve_defect_node(defect_entry)
+        if root_module is None or root_id is None:
+            return []
+        scope = []
+        for node in self.get_branch_downstream(root_module, root_id, batch_no):
+            if node["module"] == "defect":
+                continue
+            row = store.find(node["module"], node["entry_id"])
+            scope.append({
+                "module": node["module"],
+                "module_name": PROCESS_NAMES.get(node["module"], node["module"]),
+                "entry_id": node["entry_id"],
+                "登记编号": row.get("登记编号", "") if row else "",
+                "status": row.get("status", "") if row else "",
+                "frozen": store.is_frozen(node["module"], node["entry_id"]),
+                "freeze_reason": store.get_frozen_reason(node["module"], node["entry_id"]),
+            })
+        return scope
 
     def _resolve_module_from_node(self, node_desc: str) -> str | None:
         """从节点描述解析工序模块名。"""

@@ -6,7 +6,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from app.services.pipeline import pipeline
+from app.services.pipeline import PROCESS_NAMES, pipeline
+from app.store import store
 
 router = APIRouter(prefix="/api/pipeline", tags=["批次流水线"])
 
@@ -77,9 +78,51 @@ def freeze_downstream(
     defect_entry_id: int = Query(...),
     reason: str = Query(default="不合格处置"),
 ) -> dict[str, Any]:
-    """冻结批次中不合格发现点之后的所有下游记录。"""
+    """冻结批次中不合格发现点之后的真实下游支路记录。"""
     count, keys = pipeline.freeze_batch_downstream(batch_no, defect_entry_id, reason)
     return {"ok": True, "frozen_count": count, "frozen_keys": keys}
+
+
+@router.get("/defect/{defect_entry_id}/receipt")
+def defect_disposal_receipt(defect_entry_id: int) -> dict[str, Any]:
+    """查询某一项不合格处置的回执：冻结原因、关联清单及每条记录现状。"""
+    from app.services import service_for
+    svc = service_for("defect")
+    receipt = svc.get_disposal_receipt(defect_entry_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"缺陷记录 {defect_entry_id} 不存在")
+    return {"ok": True, "receipt": receipt}
+
+
+@router.get("/node/{process_module}/{entry_id}/capabilities")
+def node_capabilities(process_module: str, entry_id: int) -> dict[str, Any]:
+    """班组长查询某工序记录是否生成过草稿、当前还能做什么。"""
+    from app.services import service_for
+    svc = service_for("defect")
+    detail = svc.get_node_capabilities(process_module, entry_id)
+    if not detail.get("exists"):
+        raise HTTPException(
+            status_code=404,
+            detail=f"{process_module} 记录 {entry_id} 不存在，未生成过任何草稿")
+    return {"ok": True, "detail": detail}
+
+
+@router.get("/node/{process_module}/{entry_id}/downstream")
+def node_downstream(process_module: str, entry_id: int,
+                    batch_no: str = Query(default="")) -> dict[str, Any]:
+    """按真实上游血缘查询某工序节点的下游支路记录。"""
+    nodes = pipeline.get_branch_downstream(process_module, entry_id, batch_no)
+    items = []
+    for node in nodes:
+        row = store.find(node["module"], node["entry_id"])
+        items.append({
+            "module": node["module"],
+            "module_name": PROCESS_NAMES.get(node["module"], node["module"]),
+            "entry_id": node["entry_id"],
+            "status": row.get("status", "") if row else "",
+            "frozen": store.is_frozen(node["module"], node["entry_id"]),
+        })
+    return {"ok": True, "root": f"{process_module}/{entry_id}", "items": items}
 
 
 @router.post("/sample/{sample_entry_id}/link")
@@ -113,10 +156,5 @@ def list_events(
     entry_id: int | None = Query(default=None),
 ) -> dict[str, Any]:
     """获取事件日志。"""
-    events = store().get_events(module=module, entry_id=entry_id)
+    events = store.get_events(module=module, entry_id=entry_id)
     return {"ok": True, "events": events}
-
-
-def store():
-    from app.store import store as _store
-    return _store

@@ -107,25 +107,67 @@
       <div class="panel trace-panel" v-if="traceData">
         <h3>批次 {{ traceData.batch_no }} 追溯链 ({{ traceData.chain_length }} 步)</h3>
         <div class="trace-chain">
-          <div v-for="(node, idx) in traceData.chain" :key="idx" class="trace-node">
+          <div v-for="(node, idx) in traceData.chain" :key="idx" class="trace-node"
+            :class="{ 'trace-frozen': node.frozen }">
             <div class="node-header">
               <span class="node-index">{{ idx + 1 }}</span>
               <span class="node-module">{{ getModuleName(node.module) }}</span>
               <span class="node-status" :class="node.data?.status">
                 {{ node.data?.status || '-' }}
               </span>
+              <span v-if="node.frozen" class="node-frozen-tag" :title="node.freeze_reason || ''">
+                冻结
+              </span>
             </div>
             <div class="node-detail" v-if="node.data">
-              ID: {{ node.entry_id }} | 
-              编号: {{ node.data['登记编号'] }} | 
+              ID: {{ node.entry_id }} |
+              编号: {{ node.data['登记编号'] }} |
               <span v-if="node.data['鲜叶重量']">重量: {{ node.data['鲜叶重量'] }}kg</span>
               <span v-if="node.data['产出重量']">产出: {{ node.data['产出重量'] }}kg</span>
               <span v-if="node.data['损耗率']">损耗: {{ node.data['损耗率'] }}%</span>
             </div>
+            <div v-if="node.freeze_reason" class="node-freeze-reason">{{ node.freeze_reason }}</div>
           </div>
           <div v-if="traceData.frozen_count > 0" class="frozen-banner">
-            该批次有 {{ traceData.frozen_count }} 条记录被冻结
+            该批次有 {{ traceData.frozen_count }} 条记录被冻结（仅缺陷支路，正常支路不受影响）
           </div>
+        </div>
+      </div>
+
+      <!-- 班组长节点核查 -->
+      <div class="panel node-panel">
+        <h3>节点核查（草稿/冻结/可办事项）</h3>
+        <div class="form-group">
+          <label>工序模块</label>
+          <select v-model="nodeModule">
+            <option v-for="step in flowSteps" :key="step.key" :value="step.key">{{ step.name }}</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>记录ID</label>
+          <input v-model.number="nodeEntryId" type="number" placeholder="输入要核查的记录ID" />
+        </div>
+        <div class="button-group">
+          <button class="btn primary" type="button" @click="doNodeCapability">核查节点</button>
+        </div>
+        <div v-if="nodeMsg" class="result-msg error">{{ nodeMsg }}</div>
+        <div v-if="nodeDetail" class="node-result" data-testid="node-capability">
+          <p>记录 {{ nodeDetail.module }}/{{ nodeDetail.entry_id }}
+            （{{ nodeDetail.登记编号 || '无编号' }}）当前状态：
+            <strong>{{ nodeDetail.status }}</strong>
+            <span v-if="nodeDetail.is_draft">，曾生成过草稿</span>
+          </p>
+          <p>
+            冻结状态：
+            <strong :class="nodeDetail.frozen ? 'fail' : 'pass'">
+              {{ nodeDetail.frozen ? `已冻结（${nodeDetail.freeze_reason || '不合格处置'}）` : '未冻结' }}
+            </strong>
+          </p>
+          <p v-if="nodeDetail.source_defect_id != null">
+            来源处置单：不合格处置 #{{ nodeDetail.source_defect_id }}
+          </p>
+          <p>还能做什么：{{ nodeDetail.capabilities.join('、') }}</p>
+          <p class="node-note">{{ nodeDetail.说明 }}</p>
         </div>
       </div>
     </div>
@@ -151,8 +193,10 @@ import {
   advanceBatch,
   checkGate,
   checkWeightConservation,
+  fetchNodeCapabilities,
   fetchTraceChain,
 } from '@/api/pipeline-client'
+import type { NodeCapabilities } from '@/api/pipeline-client'
 
 const batchNo = ref('')
 const currentModule = ref('picking')
@@ -163,6 +207,12 @@ const advanceOk = ref(false)
 const gateDetail = ref<any>(null)
 const weightData = ref<any>(null)
 const traceData = ref<any>(null)
+
+// 班组长节点核查
+const nodeModule = ref('fixing')
+const nodeEntryId = ref(0)
+const nodeDetail = ref<NodeCapabilities | null>(null)
+const nodeMsg = ref('')
 
 const flowSteps = [
   { key: 'picking', name: '鲜叶采摘' },
@@ -233,6 +283,21 @@ async function doTrace() {
   } catch (err: any) {
     traceData.value = null
     advanceMsg.value = err.message || '追溯链查询失败'
+  }
+}
+
+async function doNodeCapability() {
+  nodeMsg.value = ''
+  nodeDetail.value = null
+  if (!nodeEntryId.value) {
+    nodeMsg.value = '请输入要核查的记录ID'
+    return
+  }
+  try {
+    const result = await fetchNodeCapabilities(nodeModule.value, nodeEntryId.value)
+    nodeDetail.value = result.detail
+  } catch (err: any) {
+    nodeMsg.value = err.message || '节点核查失败'
   }
 }
 </script>
@@ -470,6 +535,50 @@ async function doTrace() {
   border-radius: 6px;
   border-left: 3px solid #3498db;
 }
+
+.trace-node.trace-frozen {
+  background: #fdecea;
+  border-left-color: #e74c3c;
+}
+
+.node-frozen-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  background: #e74c3c;
+  color: #fff;
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.node-freeze-reason {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #c0392b;
+  word-break: break-all;
+}
+
+.node-panel {
+  grid-column: 1 / -1;
+}
+
+.node-result {
+  margin-top: 12px;
+  padding: 12px;
+  background: #f8f9fa;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.node-result p {
+  margin: 4px 0;
+}
+
+.node-note {
+  color: #7f8c8d;
+}
+
+.pass { color: #27ae60; }
+.fail { color: #e74c3c; }
 
 .node-header {
   display: flex;
